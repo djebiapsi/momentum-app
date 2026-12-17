@@ -1302,15 +1302,21 @@ Stratégie Momentum 12-1
         TECH_KEYWORDS = ['IA', 'Data Engineering', 'Software Engineering', 'Tech']
 
         def _parse_sections(md):
-            sections, current = {}, None
+            """{titre: {'main': [lignes], 'afrique': [lignes]}} — un `### … Afrique`
+            ouvre la sous-partie Afrique du thème courant, tout autre titre un thème."""
+            sections, current, bucket = {}, None, 'main'
             for line in md.split('\n'):
                 stripped = line.strip()
-                m = re.match(r'^#{1,3}\s+(.+)$', stripped)
+                m = re.match(r'^(#{1,3})\s+(.+)$', stripped)
                 if m:
-                    current = m.group(1).strip()
-                    sections[current] = []
+                    heading = m.group(2).strip()
+                    if current and len(m.group(1)) == 3 and 'afrique' in heading.lower():
+                        bucket = 'afrique'
+                    else:
+                        current, bucket = heading, 'main'
+                        sections[current] = {'main': [], 'afrique': []}
                 elif current and stripped:
-                    sections[current].append(stripped)
+                    sections[current][bucket].append(stripped)
             return sections
 
         def _match_section(kw, sections):
@@ -1319,53 +1325,76 @@ Stratégie Momentum 12-1
                 kl = re.sub(r'[^\w\s\-àâäéèêëîïôùûüç]', '', k.lower()).strip()
                 if kl == kw_l or kl.startswith(kw_l) or kw_l in kl.split():
                     return v
-            return []
+            return {'main': [], 'afrique': []}
 
         MONO = "font-family:'IBM Plex Mono',monospace"
+        AFRICA_COLOR = '#f59e0b'
 
-        def _render_tech_section(icon, title, border, bg, lines):
-            if not lines:
-                lines = ["Pas d'information notable pour cette édition."]
-            bullets = ''
+        def _bullets(lines, color):
+            out = ''
             for line in lines:
                 raw = re.sub(r'^(?:\d+[.)]\s+|[-•*]\s+)', '', line.strip())
                 if not raw:
                     continue
                 rendered = self._md_inline(raw)
-                bullets += (
-                    f'<div style="margin:6px 0;padding-left:12px;border-left:2px solid {border}50;'
+                out += (
+                    f'<div style="margin:6px 0;padding-left:12px;border-left:2px solid {color}50;'
                     f'font-size:13px;line-height:1.6;color:#d4d4d8;{MONO};">'
-                    f'<span style="color:{border};margin-right:6px;">›</span>{rendered}</div>'
+                    f'<span style="color:{color};margin-right:6px;">›</span>{rendered}</div>'
                 )
+            return out
+
+        def _render_tech_section(icon, title, border, bg, content):
+            main    = content['main'] or ["Pas d'information notable pour cette édition."]
+            afrique = content['afrique'] or ["Pas d'actualité africaine notable sur ce thème."]
+            africa_block = (
+                f'<div style="margin-top:10px;padding:10px 12px;background:#15130d;'
+                f'border:1px solid #2a2414;border-radius:8px;">'
+                f'<div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:1px;'
+                f'color:{AFRICA_COLOR};margin-bottom:4px;{MONO};">🌍 Afrique</div>'
+                f'{_bullets(afrique, AFRICA_COLOR)}</div>'
+            )
             return (
                 f'<div style="background:#0f0f13;border:1px solid #27272a;border-left:4px solid {border};'
                 f'border-radius:10px;padding:14px 16px;margin-bottom:12px;">'
                 f'<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">'
                 f'<span style="font-size:16px;">{icon}</span>'
                 f'<span style="font-weight:700;font-size:14px;color:#f4f4f5;{MONO};letter-spacing:-0.3px;">{title}</span>'
-                f'</div>{bullets}</div>'
+                f'</div>{_bullets(main, border)}{africa_block}</div>'
             )
 
         sections      = _parse_sections(tech_summary)
         sections_html = ''
         for (icon, title, border, bg), kw in zip(TECH_TOPICS, TECH_KEYWORDS):
-            lines = _match_section(kw, sections)
-            sections_html += _render_tech_section(icon, title, border, bg, lines)
+            content = _match_section(kw, sections)
+            sections_html += _render_tech_section(icon, title, border, bg, content)
 
-        # Sources
+        # Sources (monde puis Afrique, listes séparées)
+        items_monde   = [it for it in (news_items or []) if it.get('region') != 'afrique'][:20]
+        items_afrique = [it for it in (news_items or []) if it.get('region') == 'afrique'][:12]
         li_style   = f'margin-bottom:6px;font-size:12px;{MONO}'
-        sources_html = ''.join(
-            '<li style="' + li_style + '">'
-            '<a href="' + html_lib.escape(it.get('link', '#')) + '" style="color:#86efac;text-decoration:none;">'
-            + html_lib.escape(it.get('title', '')) + '</a>'
-            '<span style="color:#3f3f46;"> · ' + html_lib.escape(it.get('source', '')) + '</span></li>'
-            for it in (news_items or [])[:20]
-        )
+
+        def _sources_list(items, label, link_color):
+            if not items:
+                return ''
+            lis = ''.join(
+                '<li style="' + li_style + '">'
+                '<a href="' + html_lib.escape(it.get('link', '#')) + '" style="color:' + link_color
+                + ';text-decoration:none;">' + html_lib.escape(it.get('title', '')) + '</a>'
+                '<span style="color:#3f3f46;"> · ' + html_lib.escape(it.get('source', '')) + '</span></li>'
+                for it in items
+            )
+            return (
+                '<div style="font-size:11px;font-weight:600;color:#3f3f46;text-transform:uppercase;'
+                'letter-spacing:0.8px;margin:10px 0 8px;' + MONO + ';">' + label + '</div>'
+                '<ul style="padding-left:14px;margin:0;list-style:none;">' + lis + '</ul>'
+            )
+
+        sources_html = (_sources_list(items_monde, 'Sources', '#86efac')
+                        + _sources_list(items_afrique, 'Sources Afrique', '#fcd34d'))
         sources_block = (
-            '<div style="margin-top:18px;padding-top:16px;border-top:1px solid #1a1a2e;">'
-            '<div style="font-size:11px;font-weight:600;color:#3f3f46;text-transform:uppercase;'
-            'letter-spacing:0.8px;margin-bottom:8px;' + MONO + ';">Sources</div>'
-            '<ul style="padding-left:14px;margin:0;list-style:none;">' + sources_html + '</ul></div>'
+            '<div style="margin-top:18px;padding-top:6px;border-top:1px solid #1a1a2e;">'
+            + sources_html + '</div>'
         ) if sources_html else ''
 
         nb_sources = len(news_items or [])
@@ -1387,7 +1416,7 @@ Stratégie Momentum 12-1
             '-webkit-background-clip:text;-webkit-text-fill-color:transparent;'
             'background-clip:text;' + MONO + ';">' + date_str + '</h1>'
             '<div style="font-size:12px;color:#6b7280;margin-top:4px;' + MONO + ';">'
-            + heure_str + ' · 4 thèmes · ' + str(nb_sources) + ' sources</div>'
+            + heure_str + ' · 4 thèmes + Afrique · ' + str(nb_sources) + ' sources</div>'
             '</div>'
 
             + sections_html
@@ -1402,7 +1431,7 @@ Stratégie Momentum 12-1
         text_plain  = f"DIGEST TECH — {date_str} {heure_str}\n{'='*60}\n\n"
         text_plain += re.sub(r'\*\*(.+?)\*\*', r'\1', tech_summary)
         text_plain += "\n\n--- Sources ---\n"
-        for it in (news_items or [])[:20]:
+        for it in items_monde + items_afrique:
             text_plain += f"• {it.get('title','')} [{it.get('source','')}]\n  {it.get('link','')}\n"
 
         to_list = recipients or [self.to_email]

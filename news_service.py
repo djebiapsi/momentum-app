@@ -71,6 +71,21 @@ TECH_IA_FEEDS = [
     ('Korben',              'https://korben.info/feed'),
 ]
 
+# Flux tech africains pour la sous-partie « Afrique » de chaque thème du digest Tech.
+# Sélection orientée qualité : rédactions éditoriales reconnues (enquêtes, analyses,
+# données de financement), classées par fiabilité décroissante. Écartés : sites surtout
+# composés de communiqués (TechAfrica News, Afrique IT News, Digital Business Africa)
+# et flux morts/cassés (Disrupt Africa figé en 2024, Jeune Afrique, Techpoint, Ecofin).
+AFRICA_TECH_FEEDS = [
+    ('TechCabal',           'https://techcabal.com/feed/'),
+    ('Benjamin Dada',       'https://www.benjamindada.com/rss/'),
+    ('TechCentral (ZA)',    'https://techcentral.co.za/feed/'),
+    ('Africa: The Big Deal','https://thebigdeal.substack.com/feed'),
+    ('Launch Base Africa',  'https://launchbaseafrica.com/feed/'),
+    ('CIO Mag',             'https://cio-mag.com/feed/'),
+]
+AFRICA_MAX_AGE_DAYS = 7   # les flux africains publient moins : on écarte les articles périmés
+
 _TECH_DIGEST_SYSTEM = (
     "Tu es un expert en technologie, data engineering, IA et software engineering. "
     "Tu rédiges TOUJOURS et EXCLUSIVEMENT en français, même si les sources sont en anglais. "
@@ -83,20 +98,34 @@ Voici {n} articles tech récents issus de sources spécialisées.
 
 {articles}
 
+Les articles marqués « · AFRIQUE » proviennent de médias tech africains : ils sont réservés \
+aux sous-parties Afrique, les autres alimentent les puces principales.
+
 Rédige un digest Tech & IA structuré en exactement 4 sections. Chaque section contient 3 à 5 puces \
-de 1 à 2 phrases. Commence chaque puce par un **mot-clé ou outil en gras**.
+de 1 à 2 phrases, puis une sous-partie `### 🌍 Afrique` de 1 à 3 puces sur l'actualité africaine \
+propre à ce thème (pays et acteurs cités). Commence chaque puce par un **mot-clé ou outil en gras**.
 
 ## 🤖 IA & Machine Learning
 Nouveaux modèles, benchmarks, recherche, LLM, computer vision, agents IA.
+### 🌍 Afrique
 
 ## 🛠️ Data Engineering & Architecture
-Pipelines de données, bases de données, cloud, patterns d'architecture, MLOps.
+Pipelines de données, bases de données, cloud, data centers, patterns d'architecture, MLOps.
+### 🌍 Afrique
 
 ## 💻 Software Engineering & Dev
 Outils, frameworks, langages, bonnes pratiques, open source notable.
+### 🌍 Afrique
 
 ## 🌐 Tech & Culture
-Industrie tech, produits, tendances, culture dev, cybersécurité, actualités majeures.
+Industrie tech, produits, startups et levées de fonds, télécoms, fintech, cybersécurité, régulation.
+### 🌍 Afrique
+
+Exigence de qualité : privilégie les faits vérifiables et chiffrés (montants, dates, acteurs) \
+issus d'articles de fond ; ignore les communiqués promotionnels, contenus sponsorisés, \
+nominations et événements sans portée. Ne place jamais un article dans un thème qui ne lui \
+correspond pas : si aucun article africain ne convient à un thème, écris une seule puce \
+« Pas d'actualité africaine notable sur ce thème. » plutôt que de forcer.
 
 Traduis systématiquement les termes techniques quand un équivalent français courant existe. \
 Rédige entièrement en français.\
@@ -492,9 +521,11 @@ class NewsService:
 
     def fetch_tech_digest_news(self, max_per_feed=3):
         """
-        Agrège les articles depuis TECH_IA_FEEDS.
-        Limite à max_per_feed par source pour contrôler le volume (14 feeds).
-        Returns: [{'title','link','published','source','summary'}]
+        Agrège les articles depuis TECH_IA_FEEDS (region 'monde') et
+        AFRICA_TECH_FEEDS (region 'afrique', articles de plus de
+        AFRICA_MAX_AGE_DAYS jours écartés).
+        Limite à max_per_feed par source pour contrôler le volume.
+        Returns: [{'title','link','published','source','summary','region','rank'}]
         """
         try:
             import feedparser
@@ -502,39 +533,52 @@ class NewsService:
             logger.error('feedparser non installé — tech digest impossible')
             return []
 
-        items, seen = [], set()
+        import calendar
+        import time as _time
 
-        def _add(entry, source):
+        items, seen = [], set()
+        min_ts = _time.time() - AFRICA_MAX_AGE_DAYS * 86400
+
+        def _add(entry, source, region, rank):
             title = (getattr(entry, 'title', '') or '').strip()
             if not title or title.lower() in seen:
-                return
+                return False
+            parsed = getattr(entry, 'published_parsed', None)
+            if region == 'afrique' and parsed and calendar.timegm(parsed) < min_ts:
+                return False
             seen.add(title.lower())
             desc = getattr(entry, 'summary', '') or getattr(entry, 'description', '')
             items.append({
                 'title': title,
                 'link': getattr(entry, 'link', ''),
                 'published': getattr(entry, 'published', '') or '',
-                'published_parsed': getattr(entry, 'published_parsed', None),
+                'published_parsed': parsed,
                 'source': source,
                 'summary': self._strip_html(desc)[:800],
+                'region': region,
+                'rank': rank,   # ordre de la source dans sa liste = niveau de fiabilité
             })
+            return True
 
-        for source, url in TECH_IA_FEEDS:
-            try:
-                feed = feedparser.parse(url)
-                count = 0
-                for entry in feed.entries:
-                    if count >= max_per_feed:
-                        break
-                    _add(entry, source)
-                    count += 1
-            except Exception as e:
-                logger.warning('fetch_tech_digest_news: échec RSS %s (%s)', source, e)
+        for feeds, region in ((TECH_IA_FEEDS, 'monde'), (AFRICA_TECH_FEEDS, 'afrique')):
+            for rank, (source, url) in enumerate(feeds):
+                try:
+                    feed = feedparser.parse(url)
+                    count = 0
+                    for entry in feed.entries:
+                        if count >= max_per_feed:
+                            break
+                        if _add(entry, source, region, rank):
+                            count += 1
+                except Exception as e:
+                    logger.warning('fetch_tech_digest_news: échec RSS %s (%s)', source, e)
 
         items.sort(key=lambda x: x['published_parsed'] or (0,), reverse=True)
         for it in items:
             it.pop('published_parsed', None)
-        logger.info('fetch_tech_digest_news: %d articles récupérés', len(items))
+        n_af = sum(1 for it in items if it['region'] == 'afrique')
+        logger.info('fetch_tech_digest_news: %d articles récupérés (dont %d Afrique)',
+                    len(items), n_af)
         return items
 
     def summarize_tech_digest(self, news_items):
@@ -545,23 +589,31 @@ class NewsService:
         if not news_items:
             return "Aucun article tech récupéré pour cette édition."
 
-        self._enrich_content(news_items, limit=min(12, len(news_items)))
+        monde   = [it for it in news_items if it.get('region') != 'afrique']
+        afrique = [it for it in news_items if it.get('region') == 'afrique']
+        # Afrique : sources les plus fiables d'abord, puis les plus récentes (tri stable)
+        afrique.sort(key=lambda it: it.get('rank', 99))
+
+        def _pick(pool, n, per_source):
+            # Max `per_source` articles par source pour la diversité
+            selected = []
+            for it in pool:
+                if len(selected) >= n:
+                    break
+                if sum(1 for s in selected if s['source'] == it['source']) < per_source:
+                    selected.append(it)
+            return selected
+
+        sel_monde, sel_afrique = _pick(monde, 20, 3), _pick(afrique, 12, 3)
+        self._enrich_content(sel_monde,   limit=min(12, len(sel_monde)))
+        self._enrich_content(sel_afrique, limit=min(6, len(sel_afrique)))
 
         if self.api_key:
-            # Sélectionner les 20 meilleurs articles (diversité de sources)
-            seen_sources, selected = set(), []
-            for it in news_items:
-                if len(selected) >= 20:
-                    break
-                src = it['source']
-                # Max 3 articles par source pour la diversité
-                if sum(1 for s in selected if s['source'] == src) < 3:
-                    selected.append(it)
-
             blocks = []
-            for it in selected:
+            for it in sel_monde + sel_afrique:
                 body = (it.get('content') or it.get('summary') or '').strip()[:self.MAX_CONTENT_CHARS]
-                block = f"[{it['source']}] {it['title']}"
+                tag = f"{it['source']} · AFRIQUE" if it.get('region') == 'afrique' else it['source']
+                block = f"[{tag}] {it['title']}"
                 if body:
                     block += f"\n{body}"
                 blocks.append(block)
@@ -576,7 +628,7 @@ class NewsService:
                     json={
                         'model': self.model,
                         'temperature': 0.2,
-                        'max_tokens': 3500,
+                        'max_tokens': 4500,
                         'messages': [
                             {'role': 'system', 'content': _TECH_DIGEST_SYSTEM},
                             {'role': 'user',   'content': user_msg},
@@ -593,8 +645,12 @@ class NewsService:
 
         # Fallback heuristique : titres par source
         lines = ['## Sélection Tech du jour\n']
-        for it in news_items[:20]:
+        for it in sel_monde:
             lines.append(f"- **{it['source']}** — {it['title']}")
+        if sel_afrique:
+            lines.append('### 🌍 Afrique')
+            for it in sel_afrique[:8]:
+                lines.append(f"- **{it['source']}** — {it['title']}")
         return '\n'.join(lines)
 
     @staticmethod

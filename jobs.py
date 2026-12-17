@@ -398,8 +398,9 @@ def job_screener_reminder():
 def job_digest_tech():
     """
     Digest Tech & IA quotidien (10h Europe/Paris uniquement).
-    Agrège les flux TECH_IA_FEEDS, génère un résumé LLM en 4 thèmes
-    (IA/ML, Data Eng, Software Eng, Tech culture) et envoie à TECH_DIGEST_RECIPIENT.
+    Agrège les flux TECH_IA_FEEDS + AFRICA_TECH_FEEDS, génère un résumé LLM en
+    4 thèmes (IA/ML, Data Eng, Software Eng, Tech culture), chacun avec une
+    sous-partie Afrique, et envoie à TECH_DIGEST_RECIPIENT.
     """
     with app.app_context():
         print(f"[{datetime.now()}] 🤖 Digest Tech & IA…")
