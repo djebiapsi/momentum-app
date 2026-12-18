@@ -42,10 +42,11 @@ services:
   # Nécessite IB_USERNAME et IB_PASSWORD dans le .env
   ib-gateway:
     image: ghcr.io/gnzsnz/ib-gateway:stable
-    restart: unless-stopped
+    # Ni restart Docker ni autoheal : chaque relance sans session = une demande 2FA
+    # (autoheal avait produit ~100 demandes/jour en déc. 2026). Relances pilotées
+    # par le watchdog de l'app (ibkr_gateway.watchdog_decide), espacées après 3 échecs.
+    restart: "no"
     profiles: ["ibkr"]
-    labels:
-      - "autoheal=true"
     environment:
       TWS_USERID: ${IB_USERNAME:-}
       TWS_PASSWORD: ${IB_PASSWORD:-}
@@ -75,9 +76,9 @@ services:
       # Doit tourner AVANT la maintenance forcée IBKR (~minuit ET) pour éviter le crash
       AUTO_RESTART_TIME: "11:30 PM"
       TIME_ZONE: America/New_York
-      # Si timeout 2FA, IBC relance la séquence de login au lieu de mourir
-      RELOGIN_AFTER_TWOFA_TIMEOUT: "yes"
-      TWOFA_TIMEOUT_ACTION: restart
+      # 2FA non validée → IBC s'arrête (code 87) ; le watchdog de l'app relance
+      RELOGIN_AFTER_TWOFA_TIMEOUT: "no"
+      TWOFA_TIMEOUT_ACTION: exit
     ports:
       - "127.0.0.1:5900:5900"
     networks:

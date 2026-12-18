@@ -6,18 +6,13 @@ from services import (ibkr_service, get_momentum_service, get_email_service,
                      get_backtest_service, get_price_data_service, get_news_service,
                      get_fundamentals_collector, get_finra_collector,
                      get_edgar_collector)
-from ibkr_gateway import recreate_gateway
+from ibkr_gateway import run_gateway_watchdog
 from core import (compute_and_save_momentum, compute_and_save_short_signals,
                   compute_and_save_qv, get_qv_market,
                   run_market_monitor, build_briefing_payload)
 
 
 app = None  # injecté par scheduler.create_scheduler()
-
-# Suivi de la déconnexion IBKR (module-level pour persister entre appels du cron)
-_ibkr_down_since = None
-_ibkr_down_notified = False   # évite les notifications répétées pour la même coupure
-
 
 def job_rebalance_reminder():
     """
@@ -107,82 +102,17 @@ def _is_us_session():
 
 def _handle_ibkr_connectivity(ibkr_up: bool):
     """
-    Suit la connectivité IBKR entre les appels du cron.
-    - La push notification de coupure est gérée par run_market_monitor (MarketEvent IBKR_DOWN).
-    - Ici : déclenchement de l'auto-restart après 5 min de coupure continue.
+    Watchdog du conteneur IB Gateway (ibkr_gateway.run_gateway_watchdog) :
+    relance après une 2FA expirée, espacée après 3 échecs, une seule push au
+    palier. La push de coupure/reconnexion reste gérée par run_market_monitor
+    (MarketEvent IBKR_DOWN).
     """
-    global _ibkr_down_since, _ibkr_down_notified
-    if ibkr_up:
-        if _ibkr_down_since is not None:
-            print(f"[{datetime.now()}] ✅ IBKR reconnecté (était down depuis {_ibkr_down_since})")
-        _ibkr_down_since = None
-        _ibkr_down_notified = False
-        return
-
-    # IBKR est down
-    if _ibkr_down_since is None:
-        _ibkr_down_since = datetime.now()
-        print(f"[{datetime.now()}] ⚠️ IBKR down — suivi démarré")
-        return
-
-    elapsed = (datetime.now() - _ibkr_down_since).total_seconds()
-    if elapsed >= 300 and not _ibkr_down_notified:
-        _ibkr_down_notified = True
-        minutes = int(elapsed // 60)
-        print(f"[{datetime.now()}] 🔄 IBKR down depuis {minutes} min — tentative auto-restart")
-
-        # Tentative de redémarrage automatique (push géré par MarketEvent à l'ouverture)
-        try:
-            _auto_restart_gateway()
-        except Exception as e:
-            print(f"⚠️ Auto-restart gateway: {e}")
-
-
-def _auto_restart_gateway():
-    """
-    Tente de redémarrer le conteneur IB Gateway en récupérant les credentials
-    depuis Settings (déchiffrés avec la clé courante).
-    """
-    from models import Settings
-    from ibkr_service import decrypt_credential, _make_fernet
-    from flask import current_app
-
-    secret = current_app.config.get('SECRET_KEY', '')
-    enc_user = Settings.get('ibkr_username_enc')
-    enc_pass = Settings.get('ibkr_password_enc')
-    mode     = Settings.get('ibkr_trading_mode', 'live')
-
-    if not enc_user or not enc_pass:
-        print("⚠️ Auto-restart: credentials IBKR absents")
-        return
-
     try:
-        username = decrypt_credential(enc_user, secret)
-        password = decrypt_credential(enc_pass, secret)
+        action = run_gateway_watchdog(ibkr_up)
+        if action not in ('none', 'wait'):
+            print(f"[{datetime.now()}] 🛡️ Watchdog IB Gateway : {action}")
     except Exception as e:
-        print(f"⚠️ Auto-restart: déchiffrement impossible ({e})")
-        return
-
-    print(f"[{datetime.now()}] 🔄 Redémarrage IB Gateway (mode={mode})…")
-    try:
-        # Même configuration que docker-compose (READ_ONLY_API=no, etc.) :
-        # une recréation divergente laissait l'API en lecture seule.
-        recreate_gateway(username, password, mode)
-        print(f"✅ IB Gateway redémarré (mode={mode}) — 2FA requise dans ~90s")
-
-        # Notification push du redémarrage
-        try:
-            import push_service
-            push_service.send_push_all(
-                title='🔄 Gateway redémarré — 2FA requise',
-                body='IB Gateway vient d\'être redémarré automatiquement. Approuvez la 2FA sur votre téléphone IBKR.',
-                url='/',
-                tag='ibkr-restart',
-            )
-        except Exception:
-            pass
-    except Exception as e:
-        print(f"❌ Redémarrage gateway échoué: {e}")
+        print(f"⚠️ Watchdog IB Gateway: {e}")
 
 
 def job_market_monitor():

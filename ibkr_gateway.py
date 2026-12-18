@@ -68,9 +68,12 @@ def gateway_environment(username: str, password: str, trading_mode: str) -> dict
         # Doit tourner AVANT la maintenance forcée IBKR (~minuit ET) pour éviter le crash
         'AUTO_RESTART_TIME': '11:30 PM',
         'TIME_ZONE': 'America/New_York',
-        # Si timeout 2FA, IBC relance la séquence de login au lieu de mourir
-        'RELOGIN_AFTER_TWOFA_TIMEOUT': 'yes',
-        'TWOFA_TIMEOUT_ACTION': 'restart',
+        # 2FA non validée → IBC s'ARRÊTE (code 87) au lieu de relancer une 2FA toutes
+        # les ~3 min indéfiniment. Les relances sont pilotées par l'app avec
+        # espacement (`watchdog_decide`) : relancer ici + autoheal avait produit
+        # ~100 demandes 2FA/jour en déc. 2026.
+        'RELOGIN_AFTER_TWOFA_TIMEOUT': 'no',
+        'TWOFA_TIMEOUT_ACTION': 'exit',
     }
 
 
@@ -92,9 +95,9 @@ def gateway_healthcheck() -> dict:
 def recreate_gateway(username: str, password: str, trading_mode: str) -> None:
     """
     Supprime puis recrée le conteneur IB Gateway via le SDK Docker, en répliquant
-    les options du docker-compose.yml (env, healthcheck, auto-restart, autoheal,
-    VNC local, alias réseau). Bloquant (~2 s) ; le gateway met ensuite ~90 s à
-    démarrer et demande une 2FA sur le téléphone IBKR.
+    les options du docker-compose.yml (env, healthcheck, pas de restart Docker ni
+    d'autoheal, VNC local, alias réseau). Bloquant (~2 s) ; le gateway met ensuite
+    ~90 s à démarrer et demande une 2FA sur le téléphone IBKR.
     """
     import docker as docker_sdk
     client = docker_sdk.from_env()
@@ -112,8 +115,9 @@ def recreate_gateway(username: str, password: str, trading_mode: str) -> None:
         GATEWAY_IMAGE,
         name=GATEWAY_CONTAINER,
         detach=True,
-        restart_policy={'Name': 'unless-stopped'},
-        labels={'autoheal': 'true'},
+        # Ni restart Docker ni autoheal : chaque relance = une demande 2FA. C'est
+        # le watchdog de l'app qui relance, avec espacement après 3 échecs.
+        restart_policy={'Name': 'no'},
         environment=gateway_environment(username, password, trading_mode),
         ports={'5900/tcp': ('127.0.0.1', 5900)},
         healthcheck=gateway_healthcheck(),
@@ -131,3 +135,208 @@ def recreate_gateway_async(username: str, password: str, trading_mode: str) -> N
         except Exception as e:
             logger.warning('recreate_gateway_async: %s', e)
     threading.Thread(target=_run, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
+# Watchdog : relance du gateway avec espacement après échecs 2FA
+# ---------------------------------------------------------------------------
+# Chaque démarrage du gateway sans session valide envoie une demande 2FA sur
+# IBKR Mobile. Les 3 premiers échecs sont relancés au tick suivant ; ensuite
+# l'intervalle double (30 min → 1 h → 2 h → 4 h → 8 h max) et UNE notification
+# prévient l'utilisateur. Toute connexion API réussie remet le compteur à zéro.
+
+WATCHDOG_KEY = 'ibkr_gateway_watchdog'      # état JSON dans Settings
+WATCHDOG_SWITCH_KEY = 'ibkr_gateway_watchdog_enabled'   # 'false' = pas de relance
+FREE_RETRIES = 3              # échecs relancés sans délai
+BACKOFF_BASE_MIN = 30
+BACKOFF_MAX_MIN = 8 * 60
+ATTEMPT_WINDOW_S = 8 * 60     # login (~1,5 min) + fenêtre 2FA (~3 min) + marge
+CRASH_AFTER_S = 30 * 60       # arrêt après > 30 min de vie = nouvelle coupure, pas un échec 2FA
+
+
+def backoff_minutes(fails: int) -> int:
+    """Délai avant la prochaine relance après `fails` échecs consécutifs."""
+    if fails < FREE_RETRIES:
+        return 0
+    return min(BACKOFF_BASE_MIN * 2 ** (fails - FREE_RETRIES), BACKOFF_MAX_MIN)
+
+
+def _empty_watchdog_state() -> dict:
+    return {'fails': 0, 'next_retry': None, 'counted': None, 'notified': False}
+
+
+def watchdog_decide(api_up: bool, container: dict, state: dict, now):
+    """
+    Décision pure (testée) du watchdog.
+
+    container : {'status': running|exited|created|dead|restarting|missing,
+                 'health': healthy|unhealthy|starting|None,
+                 'started_at': datetime|None, 'finished_at': datetime|None}
+    state     : état persistant (voir `_empty_watchdog_state`), next_retry en
+                datetime naïf UTC comme `now`.
+    Returns (action, state, notify) — action ∈ {'none','wait','start','stop'},
+    notify = True quand le palier d'espacement vient d'être atteint.
+    """
+    from datetime import timedelta
+    st = {**_empty_watchdog_state(), **(state or {})}
+    notify = False
+
+    if api_up:
+        return 'none', _empty_watchdog_state(), False
+
+    status = container.get('status', 'missing')
+    started = container.get('started_at')
+
+    def _count_failure(attempt_id):
+        nonlocal notify
+        st['fails'] += 1
+        st['counted'] = attempt_id
+        st['next_retry'] = now + timedelta(minutes=backoff_minutes(st['fails']))
+        if st['fails'] >= FREE_RETRIES and not st['notified']:
+            st['notified'] = notify = True
+
+    if status == 'missing':
+        return 'none', st, False
+
+    if status in ('running', 'restarting'):
+        if container.get('health') == 'healthy':
+            return 'none', st, False      # gateway connecté : souci côté API, pas de 2FA à refaire
+        if started is None or (now - started).total_seconds() < ATTEMPT_WINDOW_S:
+            return 'wait', st, False      # tentative de login / 2FA en cours
+        # Bloqué sans session au-delà de la fenêtre 2FA → tentative échouée
+        attempt = started.isoformat()
+        if st['counted'] != attempt:
+            _count_failure(attempt)
+        return 'stop', st, notify
+
+    # Conteneur arrêté (2FA expirée → IBC exit 87, crash, reboot de l'hôte)
+    if started is not None:
+        attempt = started.isoformat()
+        if st['counted'] != attempt:
+            finished = container.get('finished_at')
+            lived = (finished - started).total_seconds() if finished else 0
+            if lived > CRASH_AFTER_S:
+                # Il a tourné longtemps (donc était connecté) : nouvelle coupure
+                st = {**_empty_watchdog_state(), 'counted': attempt}
+            else:
+                _count_failure(attempt)
+    if st['next_retry'] is None or now >= st['next_retry']:
+        return 'start', st, notify
+    return 'wait', st, notify
+
+
+def _parse_docker_ts(value):
+    """'2026-12-18T13:38:03.439389559Z' → datetime naïf UTC (None si jamais)."""
+    from datetime import datetime
+    if not value or value.startswith('0001-'):
+        return None
+    base = value.rstrip('Z').split('.')[0]
+    try:
+        return datetime.strptime(base, '%Y-%m-%dT%H:%M:%S')
+    except ValueError:
+        return None
+
+
+def _container_state(client) -> tuple:
+    """(conteneur SDK | None, dict d'état pour watchdog_decide)."""
+    import docker as docker_sdk
+    try:
+        c = client.containers.get(GATEWAY_CONTAINER)
+    except docker_sdk.errors.NotFound:
+        return None, {'status': 'missing'}
+    s = c.attrs.get('State', {})
+    return c, {
+        'status': s.get('Status', 'missing'),
+        'health': (s.get('Health') or {}).get('Status'),
+        'started_at': _parse_docker_ts(s.get('StartedAt')),
+        'finished_at': _parse_docker_ts(s.get('FinishedAt')),
+        'exit_code': s.get('ExitCode'),
+    }
+
+
+def load_watchdog_state() -> dict:
+    import json
+    from datetime import datetime
+    from models import Settings
+    try:
+        st = json.loads(Settings.get(WATCHDOG_KEY) or '{}')
+    except ValueError:
+        st = {}
+    if st.get('next_retry'):
+        st['next_retry'] = datetime.fromisoformat(st['next_retry'])
+    return {**_empty_watchdog_state(), **st}
+
+
+def save_watchdog_state(state: dict) -> None:
+    import json
+    from models import Settings
+    st = dict(state)
+    if st.get('next_retry') is not None:
+        st['next_retry'] = st['next_retry'].isoformat()
+    Settings.set(WATCHDOG_KEY, json.dumps(st))
+
+
+def reset_watchdog() -> None:
+    """À appeler quand l'utilisateur relance volontairement le gateway."""
+    save_watchdog_state(_empty_watchdog_state())
+
+
+def run_gateway_watchdog(api_up: bool) -> str:
+    """
+    Exécute le watchdog (contexte Flask requis). Appelé par les crons du
+    moniteur de marché. Retourne l'action effectuée (pour les logs).
+    """
+    from datetime import datetime
+    from models import Settings
+
+    if (Settings.get(WATCHDOG_SWITCH_KEY) or 'true').lower() == 'false':
+        return 'disabled'
+    state = load_watchdog_state()
+    if api_up and state == _empty_watchdog_state():
+        return 'none'           # cas nominal : pas d'appel Docker
+
+    container, cstate = None, {'status': 'missing'}
+    if not api_up:
+        try:
+            import docker as docker_sdk
+            container, cstate = _container_state(docker_sdk.from_env())
+        except Exception as e:
+            logger.warning('gateway watchdog: Docker indisponible (%s)', e)
+            return 'error'
+
+    now = datetime.utcnow()
+    action, new_state, notify = watchdog_decide(api_up, cstate, state, now)
+    if new_state != state:
+        save_watchdog_state(new_state)
+
+    try:
+        if action == 'start':
+            container.start()
+            logger.info('gateway watchdog: relance (échecs=%d) — 2FA demandée', new_state['fails'])
+        elif action == 'stop':
+            container.stop(timeout=10)
+            logger.info('gateway watchdog: tentative bloquée arrêtée (échecs=%d)', new_state['fails'])
+    except Exception as e:
+        logger.warning('gateway watchdog: %s impossible (%s)', action, e)
+
+    if notify:
+        _notify_backoff(new_state)
+    return action
+
+
+def _notify_backoff(state: dict) -> None:
+    from zoneinfo import ZoneInfo
+    from datetime import timezone
+    nxt = state.get('next_retry')
+    when = (nxt.replace(tzinfo=timezone.utc).astimezone(ZoneInfo('Europe/Paris'))
+            .strftime('%H:%M') if nxt else '?')
+    try:
+        import push_service
+        push_service.send_push_all(
+            title='🔐 IBKR : 2FA non validée',
+            body=(f"{state['fails']} demandes 2FA sans réponse. Relances espacées : "
+                  f"prochaine à {when}, puis de moins en moins souvent."),
+            url='/', tag='ibkr-2fa-backoff',
+        )
+    except Exception as e:
+        logger.warning('gateway watchdog: push impossible (%s)', e)

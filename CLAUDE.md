@@ -17,7 +17,7 @@ cp env-example.txt .env   # fill in API keys
 flask run                  # or: python app.py
 
 # Run tests
-python -m pytest test_options_service.py test_backtest_service.py test_membership.py test_crash_regime.py test_trend_regime.py test_regime_service.py test_perf_service.py test_ibkr_service.py -v
+python -m pytest test_options_service.py test_backtest_service.py test_membership.py test_crash_regime.py test_trend_regime.py test_regime_service.py test_perf_service.py test_ibkr_service.py test_ibkr_gateway.py -v
 
 # Run a single test
 python -m pytest test_options_service.py::TestBlackScholes::test_put_price_atm -v
@@ -67,7 +67,7 @@ Single-process Flask app with APScheduler for monthly automation. Serves a vanil
 | `scheduler.py` | `create_scheduler(app)` — builds the APScheduler and registers the crons |
 | `cache_utils.py` | `TTLCache` in-memory cache (spares the ~50 req/h Tiingo quota) |
 | `_bt_worker.py` | Backtest worker run as a subprocess by `/api/backtest/run` (own interpreter → gunicorn stays responsive; IBKR disabled, DB cache + Tiingo only) |
-| `ibkr_gateway.py` | **Single source of truth** for the IB Gateway container config (env `READ_ONLY_API=no`, `BYPASS_WARNING=yes`, `ALLOW_BLIND_TRADING=yes`, healthcheck, network alias) used by `routes/ibkr.py`, `jobs.py` and mirrored in `docker-compose.yml`. A divergent SDK recreate had left the API read-only in prod (every order rejected with error 321) |
+| `ibkr_gateway.py` | **Single source of truth** for the IB Gateway container config (env `READ_ONLY_API=no`, `BYPASS_WARNING=yes`, `ALLOW_BLIND_TRADING=yes`, healthcheck, network alias) used by `routes/ibkr.py`, `jobs.py` and mirrored in `docker-compose.yml`. A divergent SDK recreate had left the API read-only in prod (every order rejected with error 321). Also holds the **gateway watchdog** (`watchdog_decide`, pure and tested): no Docker restart policy and no autoheal on the gateway (each restart = one IBKR 2FA prompt; autoheal caused ~100 prompts/day in Dec 2026), IBC exits on 2FA timeout, the app restarts it — immediately for the first 3 failures, then spaced 30 min → 8 h with a single push. State in `Settings.ibkr_gateway_watchdog`; kill switch `ibkr_gateway_watchdog_enabled=false` |
 | `_ibkr_order_check.py` | End-to-end order validation CLI (status / whatif / probe / buy / sell / orders / cancel) using `IBKRService` directly, to run inside the app container |
 
 **Service classes:**
@@ -148,7 +148,7 @@ VPS Hetzner (`root@95.216.198.241`), Docker Compose. Gunicorn 1 worker. **SSH** 
 | Job | Schedule | Description |
 |---|---|---|
 | `job_market_monitor` | Every minute, mon–fri 9h–16h ET | Real-time alerts during US session |
-| `job_market_monitor_offhours` | Every 15 min, 24/7 | VIX/futures off-hours (skips during US session); also watches IBKR connectivity and can restart the IB Gateway container |
+| `job_market_monitor_offhours` | Every 15 min, 24/7 | VIX/futures off-hours (skips during US session); also runs the IB Gateway watchdog (restart with backoff after unanswered 2FA) |
 | `job_briefing('open'/'mid'/'close')` | 9h15 / 12h30 / 16h05 ET mon–fri | Briefing emails |
 | `job_rebalance_reminder` | 1st of month 8h00 ET | Runs momentum calc + sends rebalance email |
 | `job_trend_regime` | 18h10 ET mon–fri | Market regime SPY + QQQ (`core.check_regime_and_alert`): on any sleeve exposure change, recompute targets, log `MarketEvent` REGIME_*, email + push (urgent for cuts); month-end pre-alert. Informational, places no orders |

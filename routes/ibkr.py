@@ -16,7 +16,7 @@ from services import (ibkr_service, get_momentum_service, get_email_service,
 import re
 import flex_service
 from ibkr_service import encrypt_credential, decrypt_credential
-from ibkr_gateway import SOCAT_PORT, recreate_gateway_async
+from ibkr_gateway import SOCAT_PORT, recreate_gateway_async, reset_watchdog
 
 bp = Blueprint('ibkr', __name__)
 
@@ -189,6 +189,8 @@ def _ibkr_update_env_and_restart(username: str, password: str, trading_mode: str
     # Pointer l'app sur le bon port socat et forcer la reconnexion
     ibkr_service.port = port
     ibkr_service.disconnect()
+    # Relance volontaire : le compteur d'échecs 2FA du watchdog repart de zéro
+    reset_watchdog()
     # Recréation via ibkr_gateway (même env que le compose : READ_ONLY_API=no…)
     recreate_gateway_async(username, password, trading_mode)
 
